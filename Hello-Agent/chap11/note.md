@@ -384,10 +384,25 @@ alpha($\alpha$) LoRA的缩放因子，实际更新为$\Delta W = \frac{\alpha}{r
 ### SFT训练实战
 
 ```python
+import hello_agents.rl.trainers as _trainers_mod
+
+_orig_sft_init = _trainers_mod.SFTTrainerWrapper.__init__
+
+def _sft_init_bf16(self, config=None, dataset=None):
+    if config is not None:
+        config.use_fp16 = False
+        config.use_bf16 = True
+    _orig_sft_init(self, config=config, dataset=dataset)
+
+_trainers_mod.SFTTrainerWrapper.__init__ = _sft_init_bf16
+print("已强制 SFT 训练使用 bf16 混合精度")
+
 from hello_agents.tools import RLTrainingTool
 
 rl_tool = RLTrainingTool()
+# modelscope进行数据下载
 model_name = '/workspace/.cache/modelscope/models/Qwen--Qwen3-0.6B/snapshots/master'
+data_name = '/workspace/.cache/modelscope/datasets/AI-ModelScope--gsm8k/snapshots/master'
 # 完整SFT训练
 result = rl_tool.run({
     "action": "train",
@@ -395,6 +410,7 @@ result = rl_tool.run({
 
     # 模型配置
     "model_name": model_name,
+    "dataset": data_name,
     "output_dir": "./models/sft_full",
 
     # 数据配置
@@ -470,6 +486,7 @@ rl_tool = RLTrainingTool()
 eval_result = rl_tool.run({
     "action": "evaluate",
     "model_path": "./models/sft_full",
+    "dataset": data_name,
     "max_samples": 100,     # 在100个测试样本上评估
     "use_lora": True,
 })
@@ -480,11 +497,12 @@ print(f"  - 准确率: {eval_data['accuracy']}")
 print(f"  - 平均奖励: {eval_data['average_reward']}")
 print(f"  - 测试样本数: {eval_data['num_samples']}")
 
-
 # 评估预训练模型(未经SFT)
 base_result = rl_tool.run({
     "action": "evaluate",
-    "model_path": "Qwen/Qwen3-0.6B",
+    # 模型配置
+    "model_path": "./models/sft_full",
+    "dataset": data_name,
     "max_samples": 100,
     "use_lora": False,
 })
@@ -494,6 +512,7 @@ base_data = json.loads(base_result)
 sft_result = rl_tool.run({
     "action": "evaluate",
     "model_path": "./models/sft_full",
+    "dataset": data_name,
     "max_samples": 100,
     "use_lora": True,
 })
@@ -502,8 +521,413 @@ sft_data = json.loads(sft_result)
 # 对比结果
 print("模型对比:")
 print(f"预训练模型准确率: {base_data['accuracy']}")
-print(f"SFT模型准确率: {sft_data['accuracy']}"
+print(f"SFT模型准确率: {sft_data['accuracy']}")
 
 ```
 
 ## 11.4 GRPO 
+
+### 从PPO到GRPO
+
+PPO-clip: 
+$$J_{PPO}(\theta)=\mathbb{E}_{s, a\sim \pi _\theta} \left[\min \left( \frac{\pi_\theta (a|s)}{\pi_{old}(a|s)} A(s, a), clip(\frac{\pi_\theta (a|s)}{\pi_{old}(a|s)}, 1-\epsilon, 1+\epsilon)A(s, a)  \right)  \right]$$
+
+- $A(s,a)$是优势函数（Advantage）。可以用广义优势，也可以用Value Model：$A(s, a) = Q(s, a) - V(s) = r(s, a) + \gamma V(s^\prime) - V(s)$
+
+
+
+GRPO的目标函数简化为：简化优势函数，不需要value Model。使用组内相对奖励，减少奖励方差
+
+$$J_{GRPO}(\theta) = \mathbb{E}_{s, a\sim \pi _\theta} \left[ \frac{\pi_\theta (a|s)}{\pi_{ref}(a|s)}(r(s, a) - \overline{r}_{group})  \right] - \beta \cdot D_{KL}(\pi_\theta || \pi_{ref})$$
+
+- $\overline{r}_{group}$ 是组内平均奖励
+- $\beta$ 是KL散度惩罚函数
+
+
+对于 LLM 训练，GRPO 是更好的选择，因为它更简单、更稳定、显存占用更低。
+
+
+### GRPO训练实战
+
+```python
+from hello_agents.tools import RLTrainingTool
+
+# 创建训练工具
+rl_tool = RLTrainingTool()
+
+# GRPO训练
+result = rl_tool.run({
+    # 训练配置
+    "action": "train",
+    "algorithm": "grpo",
+    
+    # 模型配置
+    "model_name": "/dataset/scc/models/sft_full",  # 从SFT模型开始
+    "dataset": data_name,
+    "output_dir": "/dataset/scc/models/grpo_model",
+    
+    # 数据配置
+    "max_samples": 100,     # 使用100个样本快速测试
+    
+    # 训练参数
+    "num_epochs": 3,
+    "batch_size": 4,
+    "learning_rate": 1e-5,  # GRPO学习率通常比SFT小
+    
+    # GRPO特定参数
+    "num_generations": 4,   # 每个问题生成4个答案
+    "kl_coef": 0.05,        # KL散度惩罚系数
+    
+    # LoRA配置
+    "use_lora": True,
+    "lora_rank": 16,
+    "lora_alpha": 32,
+    
+    # 奖励函数配置
+    "reward_type": "combined",
+    "reward_config": {
+        "components": [
+            {"type": "accuracy", "weight": 1.0},
+            {"type": "length_penalty", "weight": 0.5, "target_length": 200},
+            {"type": "step", "weight": 0.3, "step_bonus": 0.1}
+        ]
+    },
+    
+    # 其他配置
+    "save_steps": 500,
+    "logging_steps": 100,
+})
+ 
+
+print(f"\n✓ 训练完成!")
+print(f"  - 模型保存路径: {result['model_path']}")
+print(f"  - 训练样本数: {result['num_samples']}")
+print(f"  - 训练轮数: {result['num_epochs']}")
+print(f"  - 平均奖励: {result['average_reward']:.4f}")
+
+
+```
+
+
+### GRPO 训练过程解析
+
+GRPO 的训练循环包括以下步骤:
+
+1. 采样阶段:对于每个问题，使用当前策略生成多个答案(num_generations个)。这些答案构成一个"组"，用于计算相对奖励。
+2. 奖励计算:对每个生成的答案计算奖励 $r_i$。奖励可以是准确率、长度惩罚、步骤奖励或它们的组合。
+3. 相对奖励:计算组内平均奖励 $\overline{r} = 1/N \sum_{i=1}^N r_i$，然后计算相对奖励$\hat{r_i}=r_i-\overline{r}$ 。这样做的好处是减少奖励方差，使训练更稳定。
+4. 策略更新:使用相对奖励更新策略，同时添加 KL 散度惩罚，防止策略偏离参考模型太远。
+5. 重复:重复上述步骤，直到完成所有训练轮次。
+
+
+```text
+# 假设我们有一个问题
+question = "What is 48 + 24?"
+
+# 生成4个答案
+answers = [
+    "48 + 24 = 72. Final Answer: 72",      # 正确
+    "48 + 24 = 72. Final Answer: 72",      # 正确
+    "48 + 24 = 70. Final Answer: 70",      # 错误
+    "Let me think... 72. Final Answer: 72" # 正确但冗长
+]
+
+# 计算奖励(假设使用准确率 + 长度惩罚)
+rewards = [1.0, 1.0, 0.0, 0.8]  # 第4个答案因为冗长被惩罚
+
+# 计算组内平均奖励
+avg_reward = (1.0 + 1.0 + 0.0 + 0.8) / 4 = 0.7
+
+# 计算相对奖励
+relative_rewards = [
+    1.0 - 0.7 = 0.3,   # 正确且简洁,相对奖励为正
+    1.0 - 0.7 = 0.3,   # 正确且简洁,相对奖励为正
+    0.0 - 0.7 = -0.7,  # 错误,相对奖励为负
+    0.8 - 0.7 = 0.1    # 正确但冗长,相对奖励较小
+]
+
+# 策略更新:增加前两个答案的概率,减少第三个答案的概率
+
+```
+
+实际应用的时候，计算每个Token的KL散度，然后求和
+
+$$D_{KL}=\sum_{i=1}^T log \frac{\pi_\theta (a_t|s, a_{\lt t})}{\pi_{ref}(a|s, a_{\lt t})}$$
+
+kl_coef (β) 的选择很重要:
+- 太小(0.01):策略可能偏离太远，导致输出格式混乱或质量下降
+- 太大(0.5):策略更新受限，学习缓慢，难以超越 SFT 模型
+- 建议(0.05-0.1):平衡探索和稳定性
+
+重点关注指标：
+- **平均奖励(Average Reward)**:应该逐渐上升。如果奖励不上升，可能是学习率太小、KL 惩罚太大、奖励函数设计不合理。如果奖励先升后降，可能是过拟合或奖励崩塌。
+- **KL 散度(KL Divergence)**:应该保持在合理范围内(0.01-0.1)。如果 KL 散度过大(>0.5)，说明策略偏离太远，需要增大 kl_coef 或降低学习率。如果 KL 散度过小(<0.001)，说明策略几乎没有更新，需要减小 kl_coef 或增大学习率。
+- **准确率(Accuracy)**:应该逐渐提升。这是最直观的指标，反映模型的实际能力。
+- **生成质量(Generation Quality)**:需要人工检查生成的答案，确保格式正确、推理清晰。
+
+
+一些问题的解决办法：
+1. reward不上升： 可能是学习率太小或 KL 惩罚太大限制了策略更新，也可能是奖励函数设计不合理或 SFT 模型质量太差
+   1. 可以增大学习率(从 1e-5 到 5e-5)、减小 kl_coef(从 0.1 到 0.05)、检查奖励函数或重新训练 SFT 模型。
+2. 当 KL 散度爆炸(超过 0.5 甚至 1.0)导致生成答案格式混乱时，通常是学习率太大或 KL 惩罚太小，或者奖励函数过于激进
+   1. 可以降低学习率(从 5e-5 到 1e-5)、增大 kl_coef(从 0.05 到 0.1)、调整奖励函数或使用梯度裁剪。
+3. 当生成质量下降(准确率提升但格式混乱、推理不清晰)时，可能是奖励函数只关注准确率忽略了其他质量指标，或 KL 惩罚太小导致模型偏离 SFT 太远，或出现过拟合
+   1. 此时应使用组合奖励函数同时优化多个指标
+   2. 增大 kl_coef 保持一致性、减少训练轮数或增加训练数据
+4. OOM
+   1. 减小 num_generations(从 8 到 4)
+   2. batch_size(从 4 到 2)或 max_new_tokens(从 512 到 256)
+   3. 使用梯度检查点和混合精度训练来缓解。
+
+
+## 11.5 模型评估与分析
+
+
+### 评估指标体系
+
+1. 准确性指标
+   1. 准确率
+   2. Top-K准确率  $Accuary@K = \frac{每个问题生成K个答案：至少有一个正确答案的数量}{总问题数}$
+      1. 反应模型的“潜力”，即通过多次采样能否找到正确答案
+   3. 数值误差（Numerical Error）对于数学问题，可以计算预测值与真实值的误差。计算公式为
+      1. $Error=1/N \sum_{i=1}^N |y_i - \hat{y_i}|$
+2. 效率指标
+   1. 平均长度，生产答案的平均token数： $L = 1/N \sum_{i=1}^N |y_i|$
+   2. 推理步骤 Reasoning Steps: $S = 1/N \sum_{i=1}^N |s_i|$
+   3. 推理时间Inference Time 
+3. 质量指标
+   1. 格式正确率（Format Correctness）： $FC=\frac{格式正确的答案数}{总答案数}$
+   2. 推理连贯性(Reasoning Coherence):推理步骤之间是否逻辑连贯。这个指标通常需要人工评估或使用专门的评估模型。
+   3. 可解释性(Explainability):答案是否容易理解和验证。包含清晰步骤的答案比直接给出结果的答案更具可解释性。
+
+
+表 11.7 评估指标对比
+
+| 类别 | 指标 | 优点 | 缺点 |
+| --- | --- | --- | --- |
+| 准确性 | Accuracy | 简单直观 | 过于粗糙 |
+| 准确性 | Accuracy@K | 反映潜力 | 需要多次采样 |
+| 准确性 | Numerical Error | 细粒度 | 仅适用数值任务 |
+| 效率 | Avg Length | 反映成本 | 不考虑质量 |
+| 效率 | Avg Steps | 反映推理风格 | 难以量化 |
+| 质量 | Format Correctness | 易于检测 | 不保证正确性 |
+| 质量 | Coherence | 全面评估 | 需要人工 |
+
+
+
+### 实战
+
+```python
+from hello_agents.tools import RLTrainingTool
+
+rl_tool = RLTrainingTool()
+
+# 全面评估
+print("=" * 50)
+print("全面评估GRPO模型")
+print("=" * 50)
+
+result = rl_tool.run({
+    "action": "evaluate",
+    "model_path": "./models/grpo_full",
+    "max_samples": 200,
+    "use_lora": True,
+    
+    # 评估配置
+    "metrics": [
+        "accuracy",           # 准确率
+        "accuracy_at_k",      # Top-K准确率
+        "average_length",     # 平均长度
+        "average_steps",      # 平均步骤数
+        "format_correctness", # 格式正确率
+    ],
+    "k": 3,  # Top-3准确率
+})
+
+# 解析结果
+eval_data = json.loads(result)
+
+# 打印结果
+print(f"\n评估结果:")
+print(f"  准确率: {eval_data['accuracy']}")
+print(f"  平均奖励: {eval_data['average_reward']}")
+print(f"  测试样本数: {eval_data['num_samples']}")
+
+```
+
+- 我们可以对比预训练模型、SFT 模型、GRPO 模型的性能:
+
+```python
+
+# 评估三个模型
+model_name = '/workspace/.cache/modelscope/models/Qwen--Qwen3-0.6B/snapshots/master'
+data_name = '/workspace/.cache/modelscope/datasets/AI-ModelScope--gsm8k/snapshots/master'
+models = [
+    ("预训练模型", model_name, False),
+    ("SFT模型", "/dataset/scc/models/sft_full", True),
+    ("GRPO模型", "/dataset/scc/models/grpo_model", True),
+]
+
+
+results = []
+for name, path, use_lora in models:
+    print(f"\n评估{name}...")
+    result = rl_tool.run({
+        "action": "evaluate",
+        "model_path": path,
+        "dataset": data_name,
+        "max_samples": 200,
+        "use_lora": use_lora,
+        "metrics": ["accuracy", "average_length", "format_correctness"],
+    })
+    results.append((name, result))
+
+# 打印对比表格
+print("\n" + "=" * 70)
+print(f"{'模型':<15} {'准确率':<12} {'平均长度':<15} {'格式正确率':<12}")
+print("=" * 70)
+for name, result in results:
+    result=json.loads(result)
+    print(f"{name:<15} {result}")
+print("=" * 70)
+```
+
+### 错误分析
+
+仅仅知道准确率是不够的，我们需要深入分析模型在哪些类型的问题上容易出错，从而指导后续改进。模型的错误可以分为四类:计算错误(推理步骤正确但计算出错，如"48/2=25"，说明数值计算能力不足)、推理错误(推理逻辑错误导致解题思路不对，如先加后除而非先除后加，说明逻辑推理能力不足)、理解错误(没有正确理解问题，如问题问"总共"但只计算了一部分，说明语言理解能力不足)、格式错误(答案正确但格式不符合要求，如缺少"Final Answer:"标记，说明格式学习不足)。
+
+
+```python
+
+from hello_agents.tools import RLTrainingTool
+
+rl_tool = RLTrainingTool()
+
+# 评估并收集错误样本
+result = rl_tool.run({
+    "action": "evaluate",
+    "model_path": "./models/grpo_full",
+    "max_samples": 200,
+    "use_lora": True,
+    "return_details": True,  # 返回详细结果
+})
+
+# 分析错误样本
+errors = result['errors']  # 错误样本列表
+print(f"总错误数: {len(errors)}")
+
+# 按错误类型分类
+error_types = {
+    "计算错误": 0,
+    "推理错误": 0,
+    "理解错误": 0,
+    "格式错误": 0,
+}
+
+for error in errors:
+    question = error['question']
+    prediction = error['prediction']
+    ground_truth = error['ground_truth']
+    
+    # 简单的错误分类逻辑(实际应用中可能需要更复杂的分析)
+    if "Final Answer:" not in prediction:
+        error_types["格式错误"] += 1
+    elif "Step" in prediction:
+        # 有推理步骤,可能是计算或推理错误
+        # 这里需要更细致的分析
+        error_types["计算错误"] += 1
+    else:
+        error_types["理解错误"] += 1
+
+# 打印错误分布
+print("\n错误类型分布:")
+for error_type, count in error_types.items():
+    percentage = count / len(errors) * 100
+    print(f"  {error_type}: {count} ({percentage:.1f}%)")
+
+```
+
+可以看到，计算错误是最主要的错误类型(42.1%)，说明模型的数值计算能力需要加强。格式错误很少(5.3%)，说明 SFT 训练效果良好。我们还可以分析模型在不同难度的问题上的表现:
+
+
+
+
+```python
+# 按推理步骤数分组
+step_groups = {
+    "简单(1-2步)": [],
+    "中等(3-4步)": [],
+    "困难(5+步)": [],
+}
+
+for sample in result['details']:
+    steps = sample['ground_truth_steps']  # 真实答案的步骤数
+    correct = sample['correct']
+    
+    if steps <= 2:
+        step_groups["简单(1-2步)"].append(correct)
+    elif steps <= 4:
+        step_groups["中等(3-4步)"].append(correct)
+    else:
+        step_groups["困难(5+步)"].append(correct)
+
+# 计算每组的准确率
+print("\n不同难度的准确率:")
+for group_name, results in step_groups.items():
+    if len(results) > 0:
+        accuracy = sum(results) / len(results)
+        print(f"  {group_name}: {accuracy:.2%} ({len(results)}个样本)")
+
+```
+
+### 改进方向
+
+```mermaid
+flowchart LR
+    dir{"改进方向"}
+    dir -->|计算错误| calc["增强计算能力"]
+    dir -->|推理错误| reason["增强多步推理"]
+    dir -->|奖励问题| reward["改进奖励函数"]
+    dir -->|整体不足| scale["扩大训练规模"]
+
+    calc --> train["训练模型"]
+    reason --> train
+    reward --> train
+    scale --> train
+
+    style dir fill:#fff9cc,stroke:#333
+    style train fill:#dceefb,stroke:#333
+```
+
+## 11.6 完整训练流程实战
+
+
+```python
+
+# 修复精度不匹配：Qwen3 以 bf16 加载，工具默认 use_fp16=True 会启用 GradScaler，
+# 对 bf16 梯度 unscale 时报 "_amp_foreach_non_finite_check_and_unscale_cuda not implemented for 'BFloat16'"。
+# bf16 混合精度不需要 GradScaler，这里强制所有 TrainerWrapper（SFT/GRPO/PPO）改用 bf16（L20 支持 bf16）。
+import hello_agents.rl.trainers as _trainers_mod
+
+def _patch_init_bf16(cls):
+    _orig_init = cls.__init__
+
+    def _init_bf16(self, *args, **kwargs):
+        config = kwargs.get("config")
+        if config is None and args:
+            config = args[0]
+        if config is not None:
+            config.use_fp16 = False
+            config.use_bf16 = True
+        return _orig_init(self, *args, **kwargs)
+
+    cls.__init__ = _init_bf16
+
+for _cls_name in ("SFTTrainerWrapper", "GRPOTrainerWrapper", "PPOTrainerWrapper"):
+    _patch_init_bf16(getattr(_trainers_mod, _cls_name))
+
+print("已强制 SFT/GRPO/PPO 训练使用 bf16 混合精度")
+
+```
+
+
