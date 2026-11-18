@@ -792,6 +792,58 @@ for name, result in results:
 print("=" * 70)
 ```
 
+```text
+评估预训练模型...
+📥 加载测试数据集 (max_samples=200)...
+📝 加载tokenizer (model=/workspace/.cache/modelscope/models/Qwen--Qwen3-0.6B/snapshots/master)...
+📥 加载 GSM8K 数据集 (split=test)...
+   使用 200 个样本（限制：200）
+📥 加载模型: /workspace/.cache/modelscope/models/Qwen--Qwen3-0.6B/snapshots/master...
+Loading weights: 100%
+ 311/311 [00:00<00:00, 9254.15it/s]
+🔮 生成预测...
+  评估进度: 100%|██████████| 200/200 [07:56<00:00,  2.38s/样本]
+📊 计算评估指标...
+
+✅ 评估完成!
+  准确率: 0.50%
+  平均奖励: 0.0050
+
+评估SFT模型...
+📥 加载测试数据集 (max_samples=200)...
+📝 加载tokenizer (model=/dataset/scc/models/sft_full)...
+📥 加载 GSM8K 数据集 (split=test)...
+   使用 200 个样本（限制：200）
+📥 加载模型: /dataset/scc/models/sft_full...
+Loading weights: 100%
+ 310/310 [00:00<00:00, 9272.09it/s]
+🔮 生成预测...
+  评估进度: 100%|██████████| 200/200 [07:37<00:00,  2.29s/样本]
+📊 计算评估指标...
+
+✅ 评估完成!
+  准确率: 12.00%
+  平均奖励: 0.1200
+
+评估GRPO模型...
+📥 加载测试数据集 (max_samples=200)...
+📝 加载tokenizer (model=/dataset/scc/models/grpo_model_v2)...
+📥 加载 GSM8K 数据集 (split=test)...
+   使用 200 个样本（限制：200）
+Map: 100%
+ 200/200 [00:00<00:00, 10956.62 examples/s]
+📥 加载模型: /dataset/scc/models/grpo_model_v2...
+Loading weights: 100%
+ 310/310 [00:04<00:00, 102.63it/s]
+🔮 生成预测...
+  评估进度: 100%|██████████| 200/200 [07:29<00:00,  2.25s/样本]
+📊 计算评估指标...
+
+✅ 评估完成!
+  准确率: 14.00%
+  平均奖励: 0.1400
+```
+
 ### 错误分析
 
 仅仅知道准确率是不够的，我们需要深入分析模型在哪些类型的问题上容易出错，从而指导后续改进。模型的错误可以分为四类:计算错误(推理步骤正确但计算出错，如"48/2=25"，说明数值计算能力不足)、推理错误(推理逻辑错误导致解题思路不对，如先加后除而非先除后加，说明逻辑推理能力不足)、理解错误(没有正确理解问题，如问题问"总共"但只计算了一部分，说明语言理解能力不足)、格式错误(答案正确但格式不符合要求，如缺少"Final Answer:"标记，说明格式学习不足)。
@@ -930,4 +982,310 @@ print("已强制 SFT/GRPO/PPO 训练使用 bf16 混合精度")
 
 ```
 
+
+### 11.6.1 端到端训练流程
+
+
+```mermaid
+flowchart LR
+    A["数据准备"] --> B["SFT 训练"]
+    B --> C["SFT 评估"]
+    C --> D["GRPO 训练"]
+    D --> E["GRPO 评估"]
+    E --> F["模型部署"]
+
+    style A fill:#dceefb,stroke:#333
+    style B fill:#fbe3f4,stroke:#333
+    style C fill:#fbe3f4,stroke:#333
+    style D fill:#d9f2e6,stroke:#333
+    style E fill:#d9f2e6,stroke:#333
+```
+
+从小规模开始:不要一开始就用全部数据训练。先用 100-1000 个样本快速迭代，验证流程和参数，确认效果后再扩大规模。这样可以节省大量时间和计算资源。
+
+数据质量检查:在训练前检查数据质量，确保格式正确、答案准确、没有重复样本。可以使用以下代码:
+
+```python
+def check_data_quality(dataset):
+    issues = []
+
+    # 检查必需字段
+    required_fields = ["prompt", "completion"]
+    for field in required_fields:
+        if field not in dataset.column_names:
+            issues.append(f"缺少字段: {field}")
+
+
+    # 检查空值
+    for i, sample in enumerate(dataset):
+        if not sample["prompt"] or not sample["completion"]:
+            issues.append(f"样本{i}包含空值")
+
+    # 检查重复
+    prompts = [s["prompt"] for s in dataset]
+    duplicates = len(prompts) - len(set(prompts))
+    if duplicates > 0:
+        issues.append(f"发现{duplicates}个重复样本")
+
+    return issues
+
+
+# 使用
+issues = check_data_quality(dataset)
+if issues:
+    print("数据质量问题:")
+    for issue in issues:
+        print(f"  - {issue}")
+else:
+    print("✓ 数据质量检查通过")
+```
+
+### 11.6.2 超参数调优
+
+1) 网格搜索
+
+```python
+# 定义参数网格
+param_grid = {
+    "learning_rate": [1e-5, 5e-5, 1e-4],
+    "lora_rank": [8, 16, 32],
+    "kl_coef": [0.05, 0.1, 0.2],
+}
+
+best_accuracy = 0
+best_params = None
+
+# 遍历所有组合
+for lr in param_grid["learning_rate"]:
+    for rank in param_grid["lora_rank"]:
+        for kl in param_grid["kl_coef"]:
+            print(f"测试参数: lr={lr}, rank={rank}, kl={kl}")
+
+            # 训练模型
+            result = rl_tool.run({
+                "action": "train",
+                "algorithm": "grpo",
+                "learning_rate": lr,
+                "lora_rank": rank,
+                "kl_coef": kl,
+                # 其他参数...
+            })
+
+            # 评估模型
+            eval_result = rl_tool.run({
+                "action": "evaluate",
+                "model_path": result["model_path"],
+            })
+
+            # 更新最佳参数
+            if eval_result["accuracy"] > best_accuracy:
+                best_accuracy = eval_result["accuracy"]
+                best_params = {"lr": lr, "rank": rank, "kl": kl}
+
+print(f"最佳参数: {best_params}")
+print(f"最佳准确率: {best_accuracy:.2%}")
+
+```
+
+2) 随机搜素
+
+```python
+import random
+
+# 定义参数范围
+param_ranges = {
+    "learning_rate": (1e-6, 1e-4),  # 对数均匀分布
+    "lora_rank": [4, 8, 16, 32, 64],
+    "kl_coef": (0.01, 0.5),
+}
+
+best_accuracy = 0
+best_params = None
+
+# 随机采样N次
+N = 10
+for i in range(N):
+    # 随机采样参数
+    lr = 10 ** random.uniform(-6, -4)  # 对数均匀
+    rank = random.choice(param_ranges["lora_rank"])
+    kl = random.uniform(0.01, 0.5)
+
+    print(f"[{i+1}/{N}] 测试参数: lr={lr:.2e}, rank={rank}, kl={kl:.3f}")
+
+    # 训练和评估(同上)
+    # ...
+
+print(f"最佳参数: {best_params}")
+print(f"最佳准确率: {best_accuracy:.2%}")
+
+```
+
+
+
+3) 贝叶斯优化
+
+```python
+import optuna
+
+def objective(trail):
+    # 采样参数
+    lr = trial.suggest_loguniform("learning_rate", 1e-6, 1e-4)
+    rank = trial.suggest_categorical("lora_rank", [8, 16, 32])
+    kl = trial.suggest_uniform("kl_coef", 0.01, 0.5)
+    # 训练模型
+    result = rl_tool.run({
+        "action": "train",
+        "algorithm": "grpo",
+        "learning_rate": lr,
+        "lora_rank": rank,
+        "kl_coef": kl,
+        # 其他参数...
+    })
+
+    # 评估模型
+    eval_result = rl_tool.run({
+        "action": "evaluate",
+        "model_path": result["model_path"],
+    })
+
+    return eval_result["accuracy"]
+
+
+
+# 创建研究
+study = optuna.create_study(direction="maximize")
+study.optimize(objective, n_trials=20)
+
+# 打印最佳参数
+print(f"最佳参数: {study.best_params}")
+print(f"最佳准确率: {study.best_value:.2%}")
+```
+
+表 11.8 超参数调优方法对比
+
+| 方法 | 优点 | 缺点 | 适用场景 |
+| --- | --- | --- | --- |
+| 网格搜索 | 简单,全局最优 | 计算成本高 | 参数少(2-3个) |
+| 随机搜索 | 效率高 | 可能错过最优 | 参数多(4-6个) |
+| 贝叶斯优化 | 样本效率高 | 实现复杂 | 计算资源有限 |
+
+
+### 11.6.3 分布式训练
+
+
+方案选择建议:
+- 单机多卡(2-8 卡): 使用 DDP，简单高效
+- 大模型(>7B): 使用 DeepSpeed ZeRO-2 或 ZeRO-3
+- 多节点集群: 使用 DeepSpeed ZeRO-3 + Offload
+
+
+### 11.6.4 生产部署
+
+1- 模型导出
+```python
+from transformers import AutoModelForCausalLM, AutoTokenizer
+from peft import PeftModel
+
+# 加载基础模型
+base_model = AutoModelForCausalLM.from_pretrained("Qwen/Qwen3-0.6B")
+
+# 加载LoRA权重
+model = PeftModel.from_pretrained(base_model, "./models/grpo_model")
+
+# 合并权重
+merged_model = model.merge_and_unload()
+
+# 保存合并后的模型
+merged_model.save_pretrained("./models/merged_model")
+
+# 保存tokenizer
+tokenizer = AutoTokenizer.from_pretrained("Qwen/Qwen3-0.6B")
+tokenizer.save_pretrained("./models/merged_model")
+
+print("✓ 模型已导出到: ./models/merged_model")
+
+```
+
+2- 推理优化
+```python
+from transformers import AutoModelForCausalLM, AutoTokenizer
+import torch
+
+# 加载模型(使用8-bit量化)
+model = AutoModelForCausalLM.from_pretrained(
+    "./models/merged_model",
+    load_in_8bit=True,  # 8-bit量化
+    device_map="auto",  # 自动分配设备
+)
+
+tokenizer = AutoTokenizer.from_pretrained("./models/merged_model")
+
+# 推理
+def generate_answer(question):
+    prompt = f"<|im_start|>user\n{question}<|im_end|>\n<|im_start|>assistant\n"
+    inputs = tokenizer(prompt, return_tensors="pt").to(model.device)
+
+    outputs = model.generate(
+        **inputs,
+        max_new_tokens=512,
+        temperature=0.7,
+        do_sample=True,
+    )
+
+    response = tokenizer.decode(outputs[0], skip_special_tokens=False)
+    return response
+
+# 测试
+question = "What is 48 + 24?"
+answer = generate_answer(question)
+print(answer)
+
+```
+
+3- API服务
+
+
+```python
+from fastapi import FastAPI
+from pydantic import BaseModel
+from transformers import AutoModelForCausalLM, AutoTokenizer
+
+app = FastAPI()
+
+# 加载模型
+model = AutoModelForCausalLM.from_pretrained("./models/merged_model")
+tokenizer = AutoTokenizer.from_pretrained("./models/merged_model")
+
+class Question(BaseModel):
+    text: str
+    max_tokens: int = 512
+
+class Answer(BaseModel):
+    text: str
+    confidence: float
+
+@app.post("/generate", response_model=Answer)
+def generate(question: Question):
+    """生成答案"""
+    prompt = f"<|im_start|>user\n{question.text}<|im_end|>\n<|im_start|>assistant\n"
+    inputs = tokenizer(prompt, return_tensors="pt")
+
+    outputs = model.generate(
+        **inputs,
+        max_new_tokens=question.max_tokens,
+        temperature=0.7,
+        return_dict_in_generate=True,
+        output_scores=True,
+    )
+
+    response = tokenizer.decode(outputs.sequences[0], skip_special_tokens=False)
+
+    # 计算置信度(简化版)
+    confidence = 0.8  # 实际应该基于输出概率计算
+
+    return Answer(text=response, confidence=confidence)
+
+# 运行: uvicorn api:app --host 0.0.0.0 --port 8000
+
+```
 
