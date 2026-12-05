@@ -1,5 +1,5 @@
 tqdm
 openxlab
-huggingface_hub==0.20.3
+huggingface_hub>=0.20.3
 modelscope
-transformers==4.34.0
+transformers>=5.10.0  # 注：脚本不直接 import transformers，此为环境依赖；>=5.10.0 修复全部已知 CVE（Dependabot 2026-12）
